@@ -420,6 +420,9 @@ void HdcServer::NotifyInstanceSessionFree(HSession hSession, bool freeOrClear)
 {
     HDaemonInfo hdiOld = nullptr;
     AdminDaemonMap(OP_QUERY, hSession->connectKey, hdiOld);
+    if (!freeOrClear && clsServerForClient != nullptr) {
+        static_cast<HdcServerForClient *>(clsServerForClient)->InvalidateTransportSession(hSession->sessionId);
+    }
     if (hdiOld == nullptr) {
         WRITE_LOG(LOG_FATAL, "NotifyInstanceSessionFree hdiOld nullptr");
         return;
@@ -720,6 +723,9 @@ bool HdcServer::FetchCommand(HSession hSession, const uint32_t channelId, const 
         // heartbeat msg
         std::string str = hSession->heartbeat.HandleRecvHeartbeatMsg(payload, payloadSize);
         WRITE_LOG(LOG_INFO, "recv %s for session %u", str.c_str(), hSession->sessionId);
+        return ret;
+    }
+    if (sfc->HandleTransportResponse(hSession, channelId, command, payload, payloadSize)) {
         return ret;
     }
     // When you first initialize, ChannelID may be 0

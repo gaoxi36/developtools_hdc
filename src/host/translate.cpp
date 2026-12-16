@@ -449,6 +449,20 @@ namespace TranslateCommand {
             outCmd->cmdFlag = CMD_WAIT_FOR;
         } else if (!strcmp(input.c_str(), CMDSTR_CONNECT_ANY.c_str())) {
             outCmd->cmdFlag = CMD_KERNEL_TARGET_ANY;
+        } else if (!strncmp(input.c_str(), CMDSTR_HOST_TRANSPORT.c_str(), CMDSTR_HOST_TRANSPORT.size())) {
+            outCmd->cmdFlag = CMD_KERNEL_HOST_TRANSPORT;
+            string serial = input.substr(CMDSTR_HOST_TRANSPORT.size());
+            while (!serial.empty() && (serial.back() == '\0' || serial.back() == '\r' || serial.back() == '\n')) {
+                serial.pop_back();
+            }
+            serial = Base::Trim(serial);
+            if (serial.empty() || serial.size() >= MAX_CONNECTKEY_SIZE ||
+                serial.find_first_of(" \t\r\n") != string::npos) {
+                stringError = "Invalid transport serial";
+                outCmd->bJumpDo = true;
+            } else {
+                outCmd->parameters = serial;
+            }
         } else if (!strncmp(input.c_str(), CMDSTR_CONNECT_TARGET.c_str(), CMDSTR_CONNECT_TARGET.size())) {
             outCmd->parameters = input.c_str() + CMDSTR_CONNECT_TARGET.size() + 1;  // with ' '
             stringError = TargetConnect(outCmd);

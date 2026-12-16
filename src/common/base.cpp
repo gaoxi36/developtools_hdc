@@ -495,7 +495,7 @@ namespace Base {
         HANDLE hFind = FindFirstFile((GetLogDirName() + "/*").c_str(), &findData);
         if (hFind == INVALID_HANDLE_VALUE) {
             WRITE_LOG(LOG_WARN, "Failed to open log dir");
-            return;
+            return files;
         }
 
         do {
@@ -2386,12 +2386,9 @@ void CloseOpenFd(void)
     closedir(dir);
     return;
 #elif defined(HOST_MAC)
-    int i;
     const int maxFD = 1024;
-    for (i = 0; i < maxFD; ++i) {
-        // close file pipe
-        int fd = i;
-        Base::CloseFd(fd);
+    for (int i = 1; i < maxFD; ++i) {
+        close(i);
     }
 #endif
 }
@@ -2971,7 +2968,7 @@ void CloseOpenFd(void)
             } else {
                 WRITE_LOG(LOG_FATAL, "FindFirstFile failed, path:%s", findFileMatchStr.c_str());
             }
-            return ;
+            return g_cmdLogsFilesStrings;
         }
         do {
             if ((findData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {

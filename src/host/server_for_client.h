@@ -14,6 +14,10 @@
  */
 #ifndef HDC_SERVERFORCLIENT_H
 #define HDC_SERVERFORCLIENT_H
+#include <deque>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
 #include "host_common.h"
 #include "translate.h"
 
@@ -27,6 +31,9 @@ public:
     void EchoClientRaw(const HChannel hChannel, uint8_t *payload, const int payloadSize);
     void SendCommandToClient(const HChannel hChannel, const uint16_t commandFlag, uint8_t *payload,
                              const int payloadSize);
+    bool HandleTransportResponse(HSession hSession, uint32_t channelId, uint16_t command,
+                                 uint8_t *payload, const int payloadSize);
+    void InvalidateTransportSession(uint32_t deviceSessionId);
     uint16_t GetTCPListenPort();
     void Stop();
 
@@ -47,6 +54,16 @@ private:
     bool SendToDaemon(HChannel hChannel, const uint16_t commandFlag, uint8_t *bufPtr, const int bufSize);
     int BindChannelToSession(HChannel hChannel, uint8_t *bufPtr, const int bytesIO);
     bool CheckAutoFillTarget(HChannel hChannel);
+    bool EnterHostTransport(HChannel hChannel, const string &serial, string &error);
+    int HandleTransportRequest(HChannel hChannel, uint8_t *bufPtr, const int bytesIO);
+    void ClearTransportBridge(uint32_t bridgeChannelId);
+    void ClearAllTransportBridges();
+    void SendTransportStatus(HChannel hChannel, bool ok, const string &message);
+    void QueueTransportFrame(uint32_t bridgeChannelId, uint32_t remoteChannelId,
+                             uint16_t commandFlag, const uint8_t *payload, int payloadSize);
+    void FlushTransportSendQueue();
+    static void OnTransportAsync(uv_async_t *handle);
+    void NotifyInstanceChannelFree(HChannel hChannel) override;
     bool CommandRemoveSession(HChannel hChannel, const char *connectKey);
     bool CommandRemoveForward(const string &forwardKey);
     bool RemoveFportkey(const string &forwardKey);
@@ -74,6 +91,22 @@ private:
 #endif
     uv_tcp_t tcpListen;
     void *clsServer;
+    struct TransportBridgeInfo {
+        string serial;
+        uint32_t deviceSessionId;
+        std::unordered_set<uint32_t> staleRemoteChannels;
+    };
+    struct TransportSendItem {
+        uint32_t bridgeChannelId;
+        string body;
+    };
+    std::mutex transportMutex;
+    std::unordered_map<uint32_t, TransportBridgeInfo> transportBridges;
+    std::unordered_map<uint64_t, uint32_t> transportRemoteToInternal;
+    std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> transportInternalToRemote;
+    std::deque<TransportSendItem> transportSendQueue;
+    uv_async_t transportAsync{};
+    bool transportAsyncInited = false;
     const std::set<uint16_t> FEATURE_CHECK_SET = {
         CMD_UNITY_EXECUTE_EX,
     }; // feature cmdFlag

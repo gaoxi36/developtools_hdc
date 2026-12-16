@@ -42,6 +42,11 @@ HdcServerForClient::~HdcServerForClient()
 
 void HdcServerForClient::Stop()
 {
+    if (transportAsyncInited) {
+        Base::TryCloseHandle((uv_handle_t *)&transportAsync);
+        transportAsyncInited = false;
+    }
+    ClearAllTransportBridges();
     Base::TryCloseHandle((uv_handle_t *)&tcpListen);
 #ifdef __OHOS__
     Base::TryCloseHandle((uv_handle_t *)&udsListen);
@@ -300,7 +305,9 @@ int HdcServerForClient::Initial()
         return listenError;
     }
 #endif
-    
+    uv_async_init(loopMain, &transportAsync, OnTransportAsync);
+    transportAsync.data = this;
+    transportAsyncInited = true;
     return 0;
 }
 
@@ -680,6 +687,15 @@ bool HdcServerForClient::DoCommandLocal(HChannel hChannel, void *formatCommandIn
             WRITE_LOG(LOG_DEBUG, "%s CMD_KERNEL_TARGET_ANY %s", __FUNCTION__, formatCommand->parameters.c_str());
 #endif
             ret = GetAnyTarget(hChannel);
+            hChannel->isSuccess = ret;
+            break;
+        }
+        case CMD_KERNEL_HOST_TRANSPORT: {
+            string error;
+            ret = EnterHostTransport(hChannel, formatCommand->parameters, error);
+            if (!ret) {
+                SendTransportStatus(hChannel, false, error);
+            }
             hChannel->isSuccess = ret;
             break;
         }
@@ -1127,12 +1143,313 @@ void HdcServerForClient::ReportServerVersion(HChannel hChannel)
                        version.size());
 }
 
+void HdcServerForClient::NotifyInstanceChannelFree(HChannel hChannel)
+{
+    if (hChannel != nullptr && hChannel->isHostTransport) {
+        ClearTransportBridge(hChannel->channelId);
+    }
+}
+
+void HdcServerForClient::SendTransportStatus(HChannel hChannel, bool ok, const string &message)
+{
+    string body = ok ? "OKAY" : ("FAIL" + message);
+    SendChannel(hChannel, const_cast<uint8_t *>(reinterpret_cast<const uint8_t *>(body.data())), body.size());
+}
+
+bool HdcServerForClient::EnterHostTransport(HChannel hChannel, const string &serial, string &error)
+{
+    HdcServer *ptrServer = (HdcServer *)clsServer;
+    if (serial.empty()) {
+        error = "transport serial is empty";
+        return false;
+    }
+    HDaemonInfo hdi = nullptr;
+    ptrServer->AdminDaemonMap(OP_QUERY, serial, hdi);
+    if (hdi == nullptr || hdi->connStatus != STATUS_CONNECTED || hdi->hSession == nullptr ||
+        hdi->hSession->isDead || !hdi->hSession->handshakeOK) {
+        error = "device not found or not connected: " + serial;
+        return false;
+    }
+    uint32_t deviceSessionId = hdi->hSession->sessionId;
+    {
+        std::lock_guard<std::mutex> lock(transportMutex);
+        transportBridges[hChannel->channelId] = TransportBridgeInfo{serial, deviceSessionId, {}};
+    }
+    hChannel->isHostTransport = true;
+    WRITE_LOG(LOG_INFO, "Host transport entered, channelId:%u serial:%s sessionId:%u",
+              hChannel->channelId, Hdc::MaskString(serial).c_str(), deviceSessionId);
+    SendTransportStatus(hChannel, true, "");
+    return true;
+}
+
+void HdcServerForClient::QueueTransportFrame(uint32_t bridgeChannelId, uint32_t remoteChannelId,
+                                             uint16_t commandFlag, const uint8_t *payload, int payloadSize)
+{
+    if (payloadSize < 0) {
+        payloadSize = 0;
+    }
+    TransportSendItem item;
+    item.bridgeChannelId = bridgeChannelId;
+    item.body.resize(6 + static_cast<size_t>(payloadSize));
+    uint32_t channelBe = htonl(remoteChannelId);
+    uint16_t commandBe = htons(commandFlag);
+    (void)memcpy_s(&item.body[0], 4, &channelBe, 4);
+    (void)memcpy_s(&item.body[4], 2, &commandBe, 2);
+    if (payloadSize > 0 && payload != nullptr) {
+        (void)memcpy_s(&item.body[6], static_cast<size_t>(payloadSize), payload, static_cast<size_t>(payloadSize));
+    }
+    {
+        std::lock_guard<std::mutex> lock(transportMutex);
+        transportSendQueue.push_back(std::move(item));
+    }
+    if (transportAsyncInited) {
+        uv_async_send(&transportAsync);
+    }
+}
+
+void HdcServerForClient::OnTransportAsync(uv_async_t *handle)
+{
+    HdcServerForClient *self = (HdcServerForClient *)handle->data;
+    if (self != nullptr) {
+        self->FlushTransportSendQueue();
+    }
+}
+
+void HdcServerForClient::FlushTransportSendQueue()
+{
+    std::deque<TransportSendItem> items;
+    {
+        std::lock_guard<std::mutex> lock(transportMutex);
+        items.swap(transportSendQueue);
+    }
+    for (auto &item : items) {
+        HChannel hChannel = AdminChannel(OP_QUERY, item.bridgeChannelId, nullptr);
+        if (hChannel == nullptr || !hChannel->isHostTransport || hChannel->isDead) {
+            continue;
+        }
+        SendChannel(hChannel, const_cast<uint8_t *>(reinterpret_cast<const uint8_t *>(item.body.data())),
+                    item.body.size());
+    }
+}
+
+int HdcServerForClient::HandleTransportRequest(HChannel hChannel, uint8_t *bufPtr, const int bytesIO)
+{
+    if (bytesIO < 6) {
+        WRITE_LOG(LOG_FATAL, "Host transport frame too short, channelId:%u size:%d", hChannel->channelId, bytesIO);
+        return -3;
+    }
+    uint32_t remoteChannelId = ntohl(*reinterpret_cast<uint32_t *>(bufPtr));
+    uint16_t commandFlag = ntohs(*reinterpret_cast<uint16_t *>(bufPtr + 4));
+    uint8_t *payload = bufPtr + 6;
+    int payloadSize = bytesIO - 6;
+    if (commandFlag == CMD_KERNEL_HANDSHAKE || commandFlag == CMD_HEARTBEAT_MSG) {
+        return bytesIO;
+    }
+    const uint32_t bridgeChannelId = hChannel->channelId;
+    string serial;
+    {
+        std::lock_guard<std::mutex> lock(transportMutex);
+        auto it = transportBridges.find(bridgeChannelId);
+        if (it == transportBridges.end()) {
+            return -3;
+        }
+        serial = it->second.serial;
+    }
+    HdcServer *ptrServer = (HdcServer *)clsServer;
+    HDaemonInfo hdi = nullptr;
+    ptrServer->AdminDaemonMap(OP_QUERY, serial, hdi);
+    if (hdi == nullptr || hdi->connStatus != STATUS_CONNECTED || hdi->hSession == nullptr ||
+        hdi->hSession->isDead || !hdi->hSession->handshakeOK) {
+        uint8_t closeFlag = 0;
+        QueueTransportFrame(bridgeChannelId, remoteChannelId, CMD_KERNEL_CHANNEL_CLOSE, &closeFlag, 1);
+        return bytesIO;
+    }
+    uint32_t deviceSessionId = hdi->hSession->sessionId;
+    std::unordered_set<uint32_t> channelsToClose;
+    bool dropCurrentFrame = false;
+    {
+        std::lock_guard<std::mutex> lock(transportMutex);
+        auto bridgeIt = transportBridges.find(bridgeChannelId);
+        if (bridgeIt == transportBridges.end()) {
+            return -3;
+        }
+        auto &bridgeInfo = bridgeIt->second;
+        const uint64_t currentKey = (static_cast<uint64_t>(bridgeChannelId) << 32) | remoteChannelId;
+        const bool currentChannelWasMapped =
+            transportRemoteToInternal.find(currentKey) != transportRemoteToInternal.end();
+        if (bridgeInfo.deviceSessionId != deviceSessionId) {
+            uint32_t oldSessionId = bridgeInfo.deviceSessionId;
+            for (auto it = transportRemoteToInternal.begin(); it != transportRemoteToInternal.end();) {
+                if (static_cast<uint32_t>(it->first >> 32) == bridgeChannelId) {
+                    uint32_t staleRemoteId = static_cast<uint32_t>(it->first);
+                    transportInternalToRemote.erase(it->second);
+                    it = transportRemoteToInternal.erase(it);
+                    bridgeInfo.staleRemoteChannels.insert(staleRemoteId);
+                    channelsToClose.insert(staleRemoteId);
+                } else {
+                    ++it;
+                }
+            }
+            bridgeInfo.deviceSessionId = deviceSessionId;
+            if (currentChannelWasMapped) {
+                dropCurrentFrame = true;
+            }
+            WRITE_LOG(LOG_INFO, "Host transport rebound, channelId:%u serial:%s oldSessionId:%u newSessionId:%u",
+                      bridgeChannelId, Hdc::MaskString(serial).c_str(), oldSessionId, deviceSessionId);
+        }
+        if (bridgeInfo.staleRemoteChannels.find(remoteChannelId) != bridgeInfo.staleRemoteChannels.end()) {
+            channelsToClose.insert(remoteChannelId);
+            dropCurrentFrame = true;
+        }
+    }
+    uint8_t closeFlag = 0;
+    for (uint32_t staleRemoteId : channelsToClose) {
+        QueueTransportFrame(bridgeChannelId, staleRemoteId, CMD_KERNEL_CHANNEL_CLOSE, &closeFlag, 1);
+    }
+    if (dropCurrentFrame) {
+        return bytesIO;
+    }
+    uint32_t internalChannelId = 0;
+    {
+        std::lock_guard<std::mutex> lock(transportMutex);
+        uint64_t key = (static_cast<uint64_t>(bridgeChannelId) << 32) | remoteChannelId;
+        auto it = transportRemoteToInternal.find(key);
+        if (it != transportRemoteToInternal.end()) {
+            internalChannelId = it->second;
+        } else {
+            do {
+                internalChannelId = Base::GetSecureRandom();
+            } while (internalChannelId == 0 || AdminChannel(OP_QUERY, internalChannelId, nullptr) != nullptr ||
+                     transportInternalToRemote.find(internalChannelId) != transportInternalToRemote.end());
+            transportRemoteToInternal[key] = internalChannelId;
+            transportInternalToRemote[internalChannelId] = std::make_pair(bridgeChannelId, remoteChannelId);
+        }
+    }
+    uint8_t emptyPayload = 0;
+    int sendRet = ptrServer->Send(deviceSessionId, internalChannelId, commandFlag,
+                                  payloadSize > 0 ? payload : &emptyPayload, payloadSize);
+    if (sendRet < 0) {
+        WRITE_LOG(LOG_FATAL, "Host transport forward failed, serial:%s remoteChannel:%u command:%u ret:%d",
+                  Hdc::MaskString(serial).c_str(), remoteChannelId, commandFlag, sendRet);
+        QueueTransportFrame(bridgeChannelId, remoteChannelId, CMD_KERNEL_CHANNEL_CLOSE, nullptr, 0);
+    }
+    return bytesIO;
+}
+
+bool HdcServerForClient::HandleTransportResponse(HSession hSession, uint32_t channelId, uint16_t command,
+                                                 uint8_t *payload, const int payloadSize)
+{
+    uint32_t bridgeChannelId = 0;
+    uint32_t remoteChannelId = 0;
+    {
+        std::lock_guard<std::mutex> lock(transportMutex);
+        auto it = transportInternalToRemote.find(channelId);
+        if (it == transportInternalToRemote.end()) {
+            return false;
+        }
+        bridgeChannelId = it->second.first;
+        remoteChannelId = it->second.second;
+        auto bridgeIt = transportBridges.find(bridgeChannelId);
+        if (bridgeIt == transportBridges.end() || bridgeIt->second.deviceSessionId != hSession->sessionId) {
+            return false;
+        }
+        if (command == CMD_KERNEL_CHANNEL_CLOSE) {
+            uint64_t key = (static_cast<uint64_t>(bridgeChannelId) << 32) | remoteChannelId;
+            transportRemoteToInternal.erase(key);
+            transportInternalToRemote.erase(it);
+        }
+    }
+    QueueTransportFrame(bridgeChannelId, remoteChannelId, command, payload, payloadSize);
+    return true;
+}
+
+void HdcServerForClient::InvalidateTransportSession(uint32_t deviceSessionId)
+{
+    std::vector<std::pair<uint32_t, uint32_t>> closings;
+    {
+        std::lock_guard<std::mutex> lock(transportMutex);
+        for (auto &bridgeEntry : transportBridges) {
+            auto &bridgeInfo = bridgeEntry.second;
+            if (bridgeInfo.deviceSessionId != deviceSessionId) {
+                continue;
+            }
+            bridgeInfo.deviceSessionId = 0;
+            for (auto it = transportRemoteToInternal.begin(); it != transportRemoteToInternal.end();) {
+                if (static_cast<uint32_t>(it->first >> 32) == bridgeEntry.first) {
+                    uint32_t staleRemoteId = static_cast<uint32_t>(it->first);
+                    transportInternalToRemote.erase(it->second);
+                    it = transportRemoteToInternal.erase(it);
+                    bridgeInfo.staleRemoteChannels.insert(staleRemoteId);
+                    closings.emplace_back(bridgeEntry.first, staleRemoteId);
+                } else {
+                    ++it;
+                }
+            }
+        }
+    }
+    uint8_t closeFlag = 0;
+    for (auto &entry : closings) {
+        QueueTransportFrame(entry.first, entry.second, CMD_KERNEL_CHANNEL_CLOSE, &closeFlag, 1);
+    }
+}
+
+void HdcServerForClient::ClearTransportBridge(uint32_t bridgeChannelId)
+{
+    uint32_t deviceSessionId = 0;
+    std::vector<std::pair<uint32_t, uint32_t>> closings;
+    {
+        std::lock_guard<std::mutex> lock(transportMutex);
+        auto bridgeIt = transportBridges.find(bridgeChannelId);
+        if (bridgeIt == transportBridges.end()) {
+            return;
+        }
+        deviceSessionId = bridgeIt->second.deviceSessionId;
+        for (auto it = transportRemoteToInternal.begin(); it != transportRemoteToInternal.end();) {
+            if (static_cast<uint32_t>(it->first >> 32) == bridgeChannelId) {
+                closings.emplace_back(it->second, deviceSessionId);
+                transportInternalToRemote.erase(it->second);
+                it = transportRemoteToInternal.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        transportBridges.erase(bridgeIt);
+    }
+    HdcServer *ptrServer = (HdcServer *)clsServer;
+    if (ptrServer == nullptr) {
+        return;
+    }
+    if (deviceSessionId != 0) {
+        for (auto &entry : closings) {
+            uint8_t flag = 0;
+            ptrServer->Send(entry.second, entry.first, CMD_KERNEL_CHANNEL_CLOSE, &flag, 1);
+        }
+    }
+}
+
+void HdcServerForClient::ClearAllTransportBridges()
+{
+    std::vector<uint32_t> bridgeIds;
+    {
+        std::lock_guard<std::mutex> lock(transportMutex);
+        for (auto &entry : transportBridges) {
+            bridgeIds.push_back(entry.first);
+        }
+    }
+    for (uint32_t bridgeId : bridgeIds) {
+        ClearTransportBridge(bridgeId);
+    }
+}
+
 // Here is Server to get data, the source is the SERVER's ChildWork to send data
 int HdcServerForClient::ReadChannel(HChannel hChannel, uint8_t *bufPtr, const int bytesIO)
 {
     StartTraceScope("HdcServerForClient::ReadChannel");
     if (!hChannel->handshakeOK) {
         return ChannelHandShake(hChannel, bufPtr, bytesIO);
+    }
+    if (hChannel->isHostTransport) {
+        return HandleTransportRequest(hChannel, bufPtr, bytesIO);
     }
     HDaemonInfo hdi = nullptr;
     HdcServer *ptrServer = (HdcServer *)clsServer;

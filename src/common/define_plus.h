@@ -392,6 +392,7 @@ struct HdcChannel {
     bool fromClient = false;
     bool connectLocalDevice = false;
     bool isStableBuf = false;
+    bool isHostTransport = false;
     std::atomic<uint32_t> writeFailedTimes;
 #ifdef HOST_OHOS
     bool isSupportedKillServerCmd = false;
