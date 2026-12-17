@@ -230,6 +230,14 @@ void HdcHostUSB::RemoveIgnoreDevice(string &mountInfo)
     }
 }
 
+void HdcHostUSB::RemoveIgnoreDeviceIfNotRegistered(string &mountInfo)
+{
+    auto it = mapIgnoreDevice.find(mountInfo);
+    if (it != mapIgnoreDevice.end() && it->second != HOST_USB_REGISTER) {
+        mapIgnoreDevice.erase(it);
+    }
+}
+
 void HdcHostUSB::ReviewUsbNodeLater(string &nodeKey)
 {
     HdcServer *hdcServer = (HdcServer *)clsMainBase;
@@ -237,7 +245,9 @@ void HdcHostUSB::ReviewUsbNodeLater(string &nodeKey)
     mapIgnoreDevice[nodeKey] = HOST_USB_IGNORE;
     int delayRemoveFromList = DEVICE_CHECK_INTERVAL * MINOR_TIMEOUT;  // wait little time for daemon reinit
     Base::DelayDo(&hdcServer->loopMain, delayRemoveFromList, 0, nodeKey, nullptr,
-                  [this](const uint8_t flag, string &msg, const void *) -> void { RemoveIgnoreDevice(msg); });
+                  [this](const uint8_t flag, string &msg, const void *) -> void {
+                      RemoveIgnoreDeviceIfNotRegistered(msg);
+                  });
 }
 
 void HdcHostUSB::WatchUsbNodeChange(uv_timer_t *handle)

@@ -34,6 +34,7 @@ public:
     HSession ConnectDetectDaemon(const HSession hSession, const HDaemonInfo pdi);
     void Stop();
     void RemoveIgnoreDevice(string &mountInfo);
+    void RemoveIgnoreDeviceIfNotRegistered(string &mountInfo);
     static libusb_log_level GetLibusbLogLevel(void);
     static void SetLibusbLogLevelEnv(libusb_log_level logLevel);
     void SendSoftResetToDaemon(HSession hSession, uint32_t sessionIdOld);

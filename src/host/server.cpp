@@ -443,7 +443,7 @@ void HdcServer::NotifyInstanceSessionFree(HSession hSession, bool freeOrClear)
         constexpr int waitDaemonReconnect = DEVICE_CHECK_INTERVAL + DEVICE_CHECK_INTERVAL;
         auto funcDelayUsbNotify = [this, usbMountPoint](const uint8_t flag, string &msg, const void *) -> void {
             string s = usbMountPoint;
-            clsUSBClt->RemoveIgnoreDevice(s);
+            clsUSBClt->RemoveIgnoreDeviceIfNotRegistered(s);
         };
         if (usbMountPoint.size() > 0) {
             // wait time for daemon reconnect
@@ -733,20 +733,22 @@ bool HdcServer::FetchCommand(HSession hSession, const uint32_t channelId, const 
     if (!hChannel) {
         if (command == CMD_KERNEL_CHANNEL_CLOSE) {
             // Daemon close channel and want to notify server close channel also, but it may has been
-            // closed by herself
+            // closed by herself; never reply with another CLOSE to avoid ping-pong loops.
             WRITE_LOG(LOG_WARN, "Die channelId :%lu recv CMD_KERNEL_CHANNEL_CLOSE", channelId);
-        } else {
-            // Client may be ctrl+c and Server remove channel. notify server async
-            WRITE_LOG(LOG_DEBUG, "channelId :%lu die", channelId);
+            return ret;
         }
+        // Client may be ctrl+c and Server remove channel. notify server async
+        WRITE_LOG(LOG_DEBUG, "channelId :%lu die", channelId);
         uint8_t flag = 0;
         Send(hSession->sessionId, channelId, CMD_KERNEL_CHANNEL_CLOSE, &flag, 1);
         return ret;
     }
     if (hChannel->isDead) {
         WRITE_LOG(LOG_FATAL, "FetchCommand channelId:%u isDead", channelId);
-        uint8_t flag = 0;
-        Send(hSession->sessionId, channelId, CMD_KERNEL_CHANNEL_CLOSE, &flag, 1);
+        if (command != CMD_KERNEL_CHANNEL_CLOSE) {
+            uint8_t flag = 0;
+            Send(hSession->sessionId, channelId, CMD_KERNEL_CHANNEL_CLOSE, &flag, 1);
+        }
         --hChannel->ref;
         return ret;
     }

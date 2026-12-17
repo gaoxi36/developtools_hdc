@@ -45,7 +45,7 @@ cd "$ROOT_DIR"
 python3 scripts/hdc_hash_gen.py -f hdc_hash_gen.h -i "$ROOT_DIR/" -o "$GEN_DIR/" >/dev/null
 
 CXXFLAGS=(
-    -std=c++17 -O0 -g -Wno-deprecated-declarations -Wno-unused-parameter -Wno-sign-compare
+    -std=c++17 -O2 -Wno-deprecated-declarations -Wno-unused-parameter -Wno-sign-compare
     -Wno-c++11-narrowing -Wno-vla-cxx-extension
     -DHDC_HOST -DHARMONY_PROJECT -DUSE_CONFIG_UV_THREADS -DSIZE_THREAD_POOL=128 -DHOST_MAC
     -DOPENSSL_SUPPRESS_DEPRECATED -DHDC_SUPPORT_ENCRYPT_TCP -DHDC_SUPPORT_UART

@@ -1260,8 +1260,10 @@ int HdcServerForClient::HandleTransportRequest(HChannel hChannel, uint8_t *bufPt
     ptrServer->AdminDaemonMap(OP_QUERY, serial, hdi);
     if (hdi == nullptr || hdi->connStatus != STATUS_CONNECTED || hdi->hSession == nullptr ||
         hdi->hSession->isDead || !hdi->hSession->handshakeOK) {
-        uint8_t closeFlag = 0;
-        QueueTransportFrame(bridgeChannelId, remoteChannelId, CMD_KERNEL_CHANNEL_CLOSE, &closeFlag, 1);
+        if (commandFlag != CMD_KERNEL_CHANNEL_CLOSE) {
+            uint8_t closeFlag = 0;
+            QueueTransportFrame(bridgeChannelId, remoteChannelId, CMD_KERNEL_CHANNEL_CLOSE, &closeFlag, 1);
+        }
         return bytesIO;
     }
     uint32_t deviceSessionId = hdi->hSession->sessionId;
@@ -1285,7 +1287,9 @@ int HdcServerForClient::HandleTransportRequest(HChannel hChannel, uint8_t *bufPt
                     transportInternalToRemote.erase(it->second);
                     it = transportRemoteToInternal.erase(it);
                     bridgeInfo.staleRemoteChannels.insert(staleRemoteId);
-                    channelsToClose.insert(staleRemoteId);
+                    if (staleRemoteId != remoteChannelId || commandFlag != CMD_KERNEL_CHANNEL_CLOSE) {
+                        channelsToClose.insert(staleRemoteId);
+                    }
                 } else {
                     ++it;
                 }
@@ -1298,7 +1302,9 @@ int HdcServerForClient::HandleTransportRequest(HChannel hChannel, uint8_t *bufPt
                       bridgeChannelId, Hdc::MaskString(serial).c_str(), oldSessionId, deviceSessionId);
         }
         if (bridgeInfo.staleRemoteChannels.find(remoteChannelId) != bridgeInfo.staleRemoteChannels.end()) {
-            channelsToClose.insert(remoteChannelId);
+            if (commandFlag != CMD_KERNEL_CHANNEL_CLOSE) {
+                channelsToClose.insert(remoteChannelId);
+            }
             dropCurrentFrame = true;
         }
     }
@@ -1316,7 +1322,15 @@ int HdcServerForClient::HandleTransportRequest(HChannel hChannel, uint8_t *bufPt
         auto it = transportRemoteToInternal.find(key);
         if (it != transportRemoteToInternal.end()) {
             internalChannelId = it->second;
+            if (commandFlag == CMD_KERNEL_CHANNEL_CLOSE) {
+                transportInternalToRemote.erase(internalChannelId);
+                transportRemoteToInternal.erase(it);
+            }
         } else {
+            if (commandFlag == CMD_KERNEL_CHANNEL_CLOSE) {
+                // Unknown/already-closed channel: never allocate a new mapping or echo CLOSE back.
+                return bytesIO;
+            }
             do {
                 internalChannelId = Base::GetSecureRandom();
             } while (internalChannelId == 0 || AdminChannel(OP_QUERY, internalChannelId, nullptr) != nullptr ||
@@ -1331,7 +1345,9 @@ int HdcServerForClient::HandleTransportRequest(HChannel hChannel, uint8_t *bufPt
     if (sendRet < 0) {
         WRITE_LOG(LOG_FATAL, "Host transport forward failed, serial:%s remoteChannel:%u command:%u ret:%d",
                   Hdc::MaskString(serial).c_str(), remoteChannelId, commandFlag, sendRet);
-        QueueTransportFrame(bridgeChannelId, remoteChannelId, CMD_KERNEL_CHANNEL_CLOSE, nullptr, 0);
+        if (commandFlag != CMD_KERNEL_CHANNEL_CLOSE) {
+            QueueTransportFrame(bridgeChannelId, remoteChannelId, CMD_KERNEL_CHANNEL_CLOSE, &closeFlag, 1);
+        }
     }
     return bytesIO;
 }
