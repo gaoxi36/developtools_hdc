@@ -1322,7 +1322,7 @@ int HdcServerForClient::HandleTransportRequest(HChannel hChannel, uint8_t *bufPt
         auto it = transportRemoteToInternal.find(key);
         if (it != transportRemoteToInternal.end()) {
             internalChannelId = it->second;
-            if (commandFlag == CMD_KERNEL_CHANNEL_CLOSE) {
+            if (commandFlag == CMD_KERNEL_CHANNEL_CLOSE && (payloadSize <= 0 || payload[0] == 0)) {
                 transportInternalToRemote.erase(internalChannelId);
                 transportRemoteToInternal.erase(it);
             }
@@ -1369,7 +1369,7 @@ bool HdcServerForClient::HandleTransportResponse(HSession hSession, uint32_t cha
         if (bridgeIt == transportBridges.end() || bridgeIt->second.deviceSessionId != hSession->sessionId) {
             return false;
         }
-        if (command == CMD_KERNEL_CHANNEL_CLOSE) {
+        if (command == CMD_KERNEL_CHANNEL_CLOSE && (payloadSize <= 0 || payload == nullptr || payload[0] == 0)) {
             uint64_t key = (static_cast<uint64_t>(bridgeChannelId) << 32) | remoteChannelId;
             transportRemoteToInternal.erase(key);
             transportInternalToRemote.erase(it);
